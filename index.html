@@ -497,8 +497,8 @@ const voiceId=()=>(S&&S.voice)||$('voiceSel').value;
 // 画面の切り替えは音声の準備を待たない。準備が止まっても操作できるよう、呼ぶ側は audioReady() で上限つきで待つ
 const loading={};
 // iPadのスピーカーは無音が続くと休み、次の音の出だし（「む」などの弱い子音）が欠けることがある。
-// どの音も、鳴る直前のPRE秒間だけ、ごく小さい雑音（最大 −60 dB）を流して起こす。ふだんは無音（r62。r61の流し続ける方式はやめた）
-const PRE=0.25;
+// 「む」だけ、鳴る直前のPRE秒間と鳴っている間に、ごく小さい雑音（最大 −60 dB）を流して起こす。ほかの音はr60までと同じ鳴らし方（r62）
+const PRE=0.25, preOf=m=>m==='む'?PRE:0;
 function wake(at,dur){try{const r=actx.sampleRate,n=Math.ceil((PRE+dur+0.05)*r),b=actx.createBuffer(1,n,r),d=b.getChannelData(0),f=0.02*r;
   for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*.001*Math.min(1,i/f,(n-i)/f);
   const s=actx.createBufferSource();s.buffer=b;s.connect(actx.destination);s.start(at-PRE);}catch(e){}}
@@ -536,7 +536,7 @@ function play(m,delay=0){ // 鳴り始めの時刻（performance.now 基準）�
   const buf=clipOf(m);
   if(!actx||!buf)return performance.now(); // 録音がないときは鳴らさない（呼ぶ前に hasClip で確かめる。端末の読み上げは使わない。r47）
   const src=actx.createBufferSource(); src.buffer=buf; src.connect(actx.destination);
-  const lead=0.04+PRE+delay, at=actx.currentTime+lead; src.start(at); wake(at,buf.duration);
+  const pre=preOf(m), lead=0.04+pre+delay, at=actx.currentTime+lead; src.start(at); if(pre)wake(at,buf.duration);
   // getOutputTimestamp は出力の遅れを含む。起動直後などで値が使えないときは現在時刻＋出力の遅れで近似
   const ts=actx.getOutputTimestamp?actx.getOutputTimestamp():null, now=performance.now();
   if(ts&&ts.contextTime>0&&ts.performanceTime>0&&Math.abs(now-ts.performanceTime)<1000) return ts.performanceTime+(at-ts.contextTime)*1000;
@@ -545,7 +545,7 @@ function play(m,delay=0){ // 鳴り始めの時刻（performance.now 基準）�
 function playPair(a,b){ // 2つの音を0.6秒あけて続けて鳴らし、2つ目の鳴り始めの時刻を返す
   const B=buffers[voiceId()]||{};
   if(!actx||!B[a]||!B[b])return performance.now();
-  play(a); return play(b,B[a].duration+0.6);
+  play(a); return play(b,preOf(a)+B[a].duration+0.6-preOf(b));
 }
 
 /* ── 設定画面 ── */
@@ -723,10 +723,10 @@ function soundLost(){if(!T||T.done||!S)return;const n=(T.restarts||0)+1;clearInt
 // 音が最後まで鳴り終わるだけ、出口の時計が進んだかを見る。鳴り終わる前に答えたときも、答えた瞬間に確かめる（r51）
 const sndDead=x=>actx===x.c&&(x.c.state!=='running'||x.c.currentTime-x.t0<Math.min((performance.now()-x.p0)/1000,x.need)*0.5);
 function soundCheck(){const tt=T,len=m=>{const b=clipOf(m);return b?b.duration:0;};
-  const x=tt.snd={c:actx,t0:actx.currentTime,p0:performance.now(),need:0.04+PRE+(tt.pair?len(tt.seq[0])+0.6+len(tt.seq[1]):len(tt.m))};
+  const x=tt.snd={c:actx,t0:actx.currentTime,p0:performance.now(),need:0.04+preOf(tt.pair?tt.seq[0]:tt.m)+(tt.pair?len(tt.seq[0])+0.6+len(tt.seq[1]):len(tt.m))};
   setTimeout(()=>{if(T!==tt||tt.done||tt.snd!==x||actx!==x.c)return;if(x.c.state!=='running'||x.c.currentTime-x.t0<x.need*0.9)soundLost();else x.ok=true;},Math.max(450,x.need*1000+150));}
 // 「聞く」の印は音と同時に出す（先に出ると、身構える合図になるため。r62）
-function listenOn(){const tt=T;setTimeout(()=>{if(tt!==T)return;const ic=$('listenIc');if(ic)ic.classList.add('on');},PRE*1000);}
+function listenOn(){const tt=T;setTimeout(()=>{if(tt!==T)return;const ic=$('listenIc');if(ic)ic.classList.add('on');},preOf(tt.pair?tt.seq[0]:tt.m)*1000);}
 function present(hint){
   if(taken())return;
   clearTimeout(nextTo);clearTimeout(penTo);
