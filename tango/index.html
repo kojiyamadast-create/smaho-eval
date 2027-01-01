@@ -28,6 +28,7 @@ th{color:var(--sub);font-weight:600}
 .task{position:fixed;inset:0;background:#fff;display:flex;flex-direction:column;touch-action:none;user-select:none;-webkit-user-select:none}
 .cue{height:27vh;display:flex;align-items:center;justify-content:center;font-size:30px}
 .cue>.pic{width:25vh;height:25vh}
+.cnt{font-size:min(17vh,110px);line-height:1;color:var(--main)}
 .grid{flex:1;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,minmax(0,1fr));gap:14px;padding:0 24px 24px;min-height:0}
 .cell{border:5px solid var(--line);border-radius:18px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#fff;min-height:0;min-width:0;position:relative}
 .cell.sel{border-color:#5b6b79}
@@ -225,6 +226,21 @@ async function initAudio(){
 function playAt(k, t){ const s = ctx.createBufferSource(); s.buffer = buf[k]; s.connect(ctx.destination); s.start(t); playing.push(s); }
 function stopAll(){ playing.forEach(s => { try { s.stop(); } catch(e) {} }); playing = []; }
 const lat = () => ctx.outputLatency || 0;   // 音が実際に聞こえるまでの遅れ
+// 始まりの合図：3・2・1を1秒ずつ出し、短い音を鳴らす。「1」が消えてから最初の単語（時刻T0）まで、何も出ない間をGAP秒あける
+const GAP = 1, LEAD = GAP+3.2;
+function tone(t){
+  const s = ctx.createOscillator(), g = ctx.createGain(); s.frequency.value = 520; s.connect(g); g.connect(ctx.destination);
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.12, t+.01); g.gain.exponentialRampToValueAtTime(.001, t+.16); s.start(t); s.stop(t+.18); playing.push(s);
+}
+function count(T0, late, text){
+  for (let i = 1; i <= 3; i++) tone(T0-GAP-i);
+  let n = 0;
+  const h = setInterval(() => {
+    const c = $("#cue"), x = ctx.currentTime-late+GAP; if (!c || aborted) return clearInterval(h);
+    if (x >= T0) { clearInterval(h); c.querySelector(".cnt")?.remove(); if (text) c.textContent = text; return; }
+    const m = Math.ceil(T0-x); if (m <= 3 && m !== n) { n = m; c.innerHTML = `<b class="cnt">${m}</b>`; }
+  }, 10);
+}
 
 /* ---------- 課題の画面 ---------- */
 let aborted = false;
@@ -253,7 +269,8 @@ const redo = (w, a, b) => ({first: a || "", corr: a && a !== w && b === w ? 1 : 
 const TAIL = 1.5, LATE = "間に合わなかった反応（正しい絵）", LATEX = "間に合わなかった反応（違う絵）", SOON = .3;
 async function runBlock(b, o){
   await initAudio(); board(b.layout, false);
-  const sound = o.task === "音声→絵", st = [], en = [], press = [], T0 = ctx.currentTime+1.1;
+  const sound = o.task === "音声→絵", st = [], en = [], press = [], T0 = ctx.currentTime+LEAD;
+  count(T0, sound ? lat() : 0);
   let t = T0;
   for (const w of b.seq) { const d = buf[w].duration; st.push(t); en.push(t+d); if (sound) playAt(w, t); t += d+o.isi; }
   const hold = o.feedback ? 1.6 : .35, skip = o.feedback ? 0 : .35;
@@ -299,7 +316,8 @@ async function runBlock(b, o){
 }
 // 1語ずつ。押すまで次へ進まない（15秒まで）
 async function runSingle(b){
-  await initAudio(); board(b.layout, false); await sleep(900);
+  await initAudio(); board(b.layout, false); const T0 = ctx.currentTime+LEAD; count(T0, lat());
+  while (!aborted && ctx.currentTime < T0-.06) await sleep(20);
   const out = []; let pr = null;
   for (let i = 0; i < b.seq.length && !aborted; i++) {
     const w = b.seq[i], d = buf[w].duration, s = ctx.currentTime+.06; clearCells(); playAt(w, s);
@@ -320,8 +338,9 @@ async function runSingle(b){
 }
 // 絵を隠して全部聞いてから、順番に押す
 async function runList(words, layout, o){
-  await initAudio(); board(layout, true); $("#cue").textContent = "聞いてください";
-  let t = ctx.currentTime+1.1; for (const w of words) { playAt(w, t); t += buf[w].duration+o.isi; }
+  await initAudio(); board(layout, true);
+  let t = ctx.currentTime+(o.cd ? LEAD : 1.1); if (o.cd) count(t, lat(), "聞いてください"); else $("#cue").textContent = "聞いてください";
+  for (const w of words) { playAt(w, t); t += buf[w].duration+o.isi; }
   const open = t-o.isi+Math.max(.3, o.delay);
   await new Promise(r => { const h = setInterval(() => { if (aborted || ctx.currentTime-lat() >= open) { clearInterval(h); r(); } }, 10); });
   if (aborted) { stopAll(); return null; }
@@ -419,7 +438,7 @@ async function doStm(o){
     if (!await gate(i ? left(i, o.blocks) : "ことばを 全部 聞いてから<br>順番に 押してください", i ? "つぎへ" : "はじめる")) break;
     let ok = 0, q = 0;
     for (; q < 5; q++) {
-      const r = await runList(shuffle(STMW.train).slice(0, n), shuffle(STMW.train), o); if (!r) break;
+      const r = await runList(shuffle(STMW.train).slice(0, n), shuffle(STMW.train), {...o, cd:!q}); if (!r) break;
       ok += r.all; r.rows.forEach(x => s.trials.push({block:i+1, q:q+1, all:r.all, len:n, set:"短期記憶用", isi:o.isi, ...x}));
     }
     if (q < 5) break;
@@ -436,7 +455,7 @@ async function doSpan(o){
   const how = "ことばを 全部 聞いてから<br>順番に 押してください", s = blank({kind:SK, task:STM, isi:1}), G = {"訓練語":STMW.train, "非訓練語":STMW.test}, used = {}; let on = Object.keys(G), block = 0, lay = "";
   if (o.practice) {
     if (!await gate("練習です<br>"+how, "はじめる")) return home();
-    for (const n of [1, 2]) if (!await runList(shuffle(SETS[0]).slice(0, n), shuffle(SETS[0]), {isi:1, delay:0, feedback:1})) return home();
+    for (const n of [1, 2]) if (!await runList(shuffle(SETS[0]).slice(0, n), shuffle(SETS[0]), {isi:1, delay:0, feedback:1, cd:n === 1})) return home();
   }
   for (let n = 1; n <= 6 && on.length && !aborted; n++) for (const k of shuffle(on)) {
     if (!await gate(block ? "つづけます" : "ここから 本番です<br>"+how, block ? "つぎへ" : "はじめる")) break;
@@ -444,7 +463,7 @@ async function doSpan(o){
     for (; q < SQ; q++) {
       const w = shuffle(G[k]).sort((a,b) => (used[a] || 0)-(used[b] || 0)).slice(0, n); w.forEach(x => used[x] = (used[x] || 0)+1);   // 出た回数の少ない単語から選ぶ
       let l; do { l = shuffle(G[k]); } while (l.join() === lay); lay = l.join();
-      const r = await runList(shuffle(w), l, {isi:1, delay:0, feedback:0, skip:1}); if (!r) break;
+      const r = await runList(shuffle(w), l, {isi:1, delay:0, feedback:0, skip:1, cd:!q}); if (!r) break;
       ok += r.all; r.rows.forEach(x => s.trials.push({block, q:q+1, all:r.all, len:n, set:k, isi:1, ...x}));
     }
     if (q < SQ) break;
@@ -581,7 +600,7 @@ function opt(path, vals){
 }
 const line = (t, x) => `<div class="row setting"><b>${t}</b>${x}</div>`;
 const fold = (k, t, x) => `<details data-d="${k}" ${S.open[k] ? "open" : ""}><summary>${t}</summary>${x}</details>`;
-const secs = (words, isi, gates) => words*(isi+.55)+gates*4;
+const secs = (words, isi, gates) => words*(isi+.55)+gates*6;
 const mins = s => Math.max(1, Math.round(s/60));
 function home(){
   stopAll();
