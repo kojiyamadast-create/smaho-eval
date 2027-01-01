@@ -201,6 +201,7 @@ async function runBlock(b, o){
   const sound = o.task === "音声→絵", st = [], en = [], press = [], T0 = ctx.currentTime+1.1;
   let t = T0;
   for (const w of b.seq) { const d = buf[w].duration; st.push(t); en.push(t+d); if (sound) playAt(w, t); t += d+o.isi; }
+  const hold = o.feedback ? 1.6 : .35, skip = o.feedback ? 0 : .35;
   let bad = -1, badT = 0;   // 誤った単語の番号と時刻（誤ったら終わる方法のときだけ使う）
   const end = t, now = () => ctx.currentTime-(sound ? lat() : 0), idx = x => { let i = -1; while (i+1 < st.length && st[i+1] <= x) i++; return i; };
   $("#grid").onpointerdown = e => {
@@ -217,9 +218,9 @@ async function runBlock(b, o){
     if (aborted) { clearInterval(h); return r(); }
     const x = now(), i = idx(x);
     if (o.strict) {
-      if (bad < 0 && i > 0 && !press.some(p => p.i === i-1)) { bad = i-1; badT = x-.35; }
-      if (bad < 0 && x >= end && !press.some(p => p.i === b.seq.length-1)) { bad = b.seq.length-1; badT = x-.35; }
-      if (bad >= 0) { stopAll(); if (x >= badT+.35) { clearInterval(h); r(); } return; }
+      if (bad < 0 && i > 0 && !press.some(p => p.i === i-1)) { bad = i-1; badT = x-skip; }
+      if (bad < 0 && x >= end && !press.some(p => p.i === b.seq.length-1)) { bad = b.seq.length-1; badT = x-skip; }
+      if (bad >= 0) { stopAll(); if (o.feedback) document.querySelector(`.cell[data-w="${b.seq[bad]}"]`)?.classList.add("good"); if (x >= badT+hold) { clearInterval(h); r(); } return; }
       if (x >= end) { clearInterval(h); return r(); }
     }
     const z1 = press.find(p => p.i === b.seq.length-1);
@@ -382,20 +383,26 @@ async function doCheck(){
   }
   finish(s);
 }
-// 山﨑ら（2014）に準じた検査：6語を5回ずつ最大30語、誤ったら終わり。3・2・1秒を3セットずつ
-const YM = "山﨑ら（2014）に準じた検査", YSETS = 3, YMAX = 30;
-const runs = s => [...new Set(s.trials.map(t => t.block))].map(k => s.trials.filter(t => t.block === k && t.ok).length);
-async function doYama(o){
+// 山﨑ら（2014）に準じた方法：1セット最大30語（6語を5回ずつ）。誤ったら終わりで、続けて正答した語数を数える
+// ref＝山﨑らの6語　test＝訓練語と非訓練語の効果判定　train＝訓練語だけの訓練（正誤を出す）
+const YM = "山﨑ら（2014）に準じた検査", YK = {ref:YM, test:"山﨑らの方法の効果判定", train:"山﨑らの方法の訓練"}, YMAX = 30, YISI = {all:[3,2,1], std:[2,1.5,1], four:[3,2,1.5,1]};
+const isY = s => Object.values(YK).includes(s.kind), avg = a => a.reduce((x,y) => x+y, 0)/a.length;
+const runs = (s,k) => { const ts = s.trials.filter(t => !k || t.set === k); return [...new Set(ts.map(t => t.block))].map(b => ts.filter(t => t.block === b && t.ok).length); };
+async function doYama(use, o){
   if (!await begin()) return;
-  const done = [], lv = o.isi === "all" ? [3,2,1] : [o.isi], ts = o.task === "both" ? ["音声→絵","絵→絵"] : [o.task];
+  const train = use === "train", done = [], lv = YISI[o.isi] || [o.isi], ts = train || o.task === "音声→絵" ? ["音声→絵"] : o.task === "both" ? ["音声→絵","絵→絵"] : [o.task], n = o.sets || 3;
   for (const task of ts) {
     if (o.practice && !await practice(task)) break;
     for (const isi of lv) {
-      const s = {...blank({kind:YM, task, isi}), plan:"固定"}, bs = Array.from({length:YSETS}, () => makeBlocks(SETS[0], "6語", 1, YMAX)[0]);
-      for (let i = 0; i < YSETS; i++) {
-        if (!await gate(i ? left(i, YSETS) : HOW[task], i ? "つぎへ" : "はじめる")) break;
-        const r = await runBlock(bs[i], {task, isi, feedback:0, strict:1}); if (!r) break;
-        r.forEach(x => s.trials.push({block:i+1, set:"6語", isi, ...x}));
+      const s = {...blank({kind:YK[use], task, isi, feedback:train}), plan:"固定", sets:n}, mk = (w, label) => makeBlocks(w, label, n, YMAX); let bs;
+      if (use === "ref") bs = mk(SETS[0], "6語"); else bs = mk(SETS[S.trained], "訓練語");
+      if (use === "test") { const b = mk(SETS[other(S.trained)], "非訓練語"), first = Math.random() < .5; bs = bs.flatMap((a,i) => first ? [a, b[i]] : [b[i], a]); }   // 訓練語と非訓練語を交互に
+      let last = -1;
+      for (let i = 0; i < bs.length; i++) {
+        const msg = train && last >= 0 ? (last === YMAX ? `${YMAX}語 全部 できました<br>` : `${last}語 続きました<br>`)+`あと ${bs.length-i}回です` : left(i, bs.length);
+        if (!await gate(i ? msg : HOW[task], i ? "つぎへ" : "はじめる")) break;
+        const r = await runBlock(bs[i], {task, isi, feedback:train ? 1 : 0, strict:1}); if (!r) break;
+        r.forEach(x => s.trials.push({block:i+1, set:bs[i].label, isi, ...x})); last = r.filter(x => x.ok).length;
       }
       s.stopped = aborted ? 1 : 0; if (s.trials.length) { save(s); done.push(s); }
       if (aborted) break;
@@ -415,7 +422,7 @@ function sum(ts){
 }
 function resultHtml(s){
   const stm = s.task === STM; let h = "";
-  if (s.kind === YM) return yTable([s]);
+  if (isY(s)) return yTable([s]);
   if (!stm) {
     h += `<div class="scroll"><table><tr><th>単語</th><th>正答数</th><th>正答率</th><th>最も長く続いた正答</th><th>潜時の平均（音声の終わりから。遅れた反応も含む）</th></tr>${["訓練語","非訓練語","追加の単語"].map(k => { const r = sum(s.trials.filter(t => t.set === k)); return r.n ? `<tr><td>${k}</td><td>${r.ok} / ${r.n}</td><td>${pct(r.ok, r.n)}</td><td>${r.run}語</td><td>${r.rt}</td></tr>` : ""; }).join("")}</table></div>`;
     const e = sum(s.trials).e, k = Object.keys(e); h += `<p><b>誤りの種類：</b>${k.length ? k.map(x => x+" "+e[x]).join("、") : "なし"}</p>`;
@@ -427,15 +434,16 @@ function resultHtml(s){
 }
 function yTable(ss){
   const errs = {}; ss.forEach(s => s.trials.forEach(t => { if (t.err) errs[t.err] = (errs[t.err] || 0)+1; }));
-  return `<div class="scroll"><table><tr><th>課題</th><th>間隔</th>${[1,2,3].map(i => `<th>${i}セット目</th>`).join("")}<th>平均</th></tr>${ss.map(s => { const r = runs(s); return `<tr><td>${s.task}</td><td>${s.isi}秒</td>${[0,1,2].map(i => `<td>${r[i] ?? "－"}</td>`).join("")}<td>${r.length === YSETS ? (r.reduce((a,b) => a+b)/YSETS).toFixed(2) : "－"}</td></tr>`; }).join("")}</table></div><p class="sub">続けて正答した語数です（最大${YMAX}語）。誤答か、次の単語が始まるまでに反応がなければ、そのセットは終わります。</p><p><b>誤りの種類：</b>${Object.keys(errs).length ? Object.keys(errs).map(x => x+" "+errs[x]).join("、") : "なし"}</p>`;
+  const mx = Math.max(...ss.map(s => s.sets || 3)), no = Array.from({length:mx}, (_,i) => i);
+  return `<div class="scroll"><table><tr><th>課題</th><th>間隔</th><th>単語</th>${no.map(i => `<th>${i+1}セット目</th>`).join("")}<th>平均</th></tr>${ss.flatMap(s => ["6語","訓練語","非訓練語"].filter(k => s.trials.some(t => t.set === k)).map(k => { const r = runs(s, k); return `<tr><td>${s.task}</td><td>${s.isi}秒</td><td>${k}</td>${no.map(i => `<td>${r[i] ?? "－"}</td>`).join("")}<td>${r.length === (s.sets || 3) ? avg(r).toFixed(2) : "－"}</td></tr>`; })).join("")}</table></div><p class="sub">続けて正答した語数です（最大${YMAX}語）。誤答か、次の単語が始まるまでに反応がなければ、そのセットは終わります。</p><p><b>誤りの種類：</b>${Object.keys(errs).length ? Object.keys(errs).map(x => x+" "+errs[x]).join("、") : "なし"}</p>`;
 }
 function resultsY(ss){
-  app.innerHTML = `<div class="wrap"><h1>結果</h1><div class="sub">${ss[0].id}　${when(ss[0].date)}　${YM}${ss.some(s => s.stopped) ? "　（途中で中止）" : ""}</div><div class="card">${yTable(ss)}</div><div class="row"><button id="csv">CSVを書き出す</button><button id="bk">最初の画面に戻る</button></div></div>`;
+  app.innerHTML = `<div class="wrap"><h1>結果</h1><div class="sub">${ss[0].id}　${when(ss[0].date)}　${ss[0].kind}${ss.some(s => s.stopped) ? "　（途中で中止）" : ""}</div><div class="card">${yTable(ss)}</div><div class="row"><button id="csv">CSVを書き出す</button><button id="bk">最初の画面に戻る</button></div></div>`;
   $("#csv").onclick = () => csv(ss); $("#bk").onclick = home;
 }
 const z = x => String(x).padStart(2, "0");
 const when = d => { d = new Date(d); return `${d.getFullYear()}/${z(d.getMonth()+1)}/${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; };
-const cond = s => s.kind+"・"+s.task+(s.kind === "効果判定" || s.kind === YM ? `・${s.isi}秒` : "")+(s.cat ? `・カテゴリー${CAT[s.cat]}・音${SOUND[s.snd]}` : "")+(s.fixed ? "・配置固定" : "");
+const cond = s => s.kind+"・"+s.task+(s.kind === "効果判定" || isY(s) ? `・${s.isi}秒` : "")+(s.cat ? `・カテゴリー${CAT[s.cat]}・音${SOUND[s.snd]}` : "")+(s.fixed ? "・配置固定" : "");
 function result(s, back){
   app.innerHTML = `<div class="wrap"><h1>結果</h1><div class="sub">${s.id}　${when(s.date)}　${cond(s)}${s.stopped ? "　（途中で中止）" : ""}</div><div class="card">${resultHtml(s)}</div><div class="row"><button id="csv">CSVを書き出す</button><button id="bk">${back ? "記録に戻る" : "最初の画面に戻る"}</button></div></div>`;
   $("#csv").onclick = () => csv([s]); $("#bk").onclick = back || home;
@@ -456,7 +464,7 @@ function csv(ss){
   a.download = `単語処理_${ss[0].id}_${when(ss[0].date).slice(0,10).replaceAll("/","")}.csv`; a.click();
 }
 function records(){
-  const all = load().sessions.filter(s => s.id === S.id).reverse(), f = (s,k) => { const r = sum(s.trials.filter(t => t.set === k)); return r.n ? `${r.ok} / ${r.n}` : "－"; };
+  const all = load().sessions.filter(s => s.id === S.id).reverse(), f = (s,k) => { if (isY(s)) { const r = runs(s, k); return s.trials.some(t => t.set === k) ? `平均${avg(r).toFixed(1)}語` : "－"; } const r = sum(s.trials.filter(t => t.set === k)); return r.n ? `${r.ok} / ${r.n}` : "－"; };
   app.innerHTML = `<div class="wrap"><h1>${S.id} の記録</h1><div class="card scroll">${all.length ? `<table><tr><th>日時</th><th>内容</th><th>訓練語</th><th>非訓練語</th><th>追加の単語</th><th></th></tr>${all.map((s,i) => `<tr><td>${when(s.date)}</td><td>${cond(s)}${s.stopped ? "（中止）" : ""}</td><td>${f(s,"訓練語")}</td><td>${f(s,"非訓練語")}</td><td>${f(s,"追加の単語")}</td><td><button data-i="${i}">見る</button></td></tr>`).join("")}</table>` : "まだ記録はありません。"}</div><div class="row"><button id="csv" ${all.length ? "" : "disabled"}>全部をCSVに書き出す</button><button id="bk">最初の画面に戻る</button></div></div>`;
   document.querySelectorAll("[data-i]").forEach(b => b.onclick = () => result(all[b.dataset.i], records));
   $("#csv").onclick = () => csv(all); $("#bk").onclick = home;
@@ -469,12 +477,13 @@ async function gallery(){
 }
 
 /* ---------- 最初の画面 ---------- */
-const S = {id:"", trained:1, mode:"conv", open:{}, test:{task:"both", isi:"auto", practice:1}, conv:{cat:"half", snd:1, isi:2, blocks:5, fixed:0, feedback:1, auto:1}, yama:{task:"both", isi:"all", practice:0}, stm:{n:2, isi:2, delay:0, blocks:3, feedback:1, auto:1}};
+const S = {id:"", trained:1, mode:"conv", open:{}, test:{task:"both", isi:"auto", practice:1}, conv:{cat:"half", snd:1, isi:2, blocks:5, fixed:0, feedback:1, auto:1}, yuse:"ref", yref:{task:"both", isi:"all", practice:0}, ytest:{task:"音声→絵", isi:"std", practice:1}, ytrain:{isi:2, sets:3, practice:0}, stm:{n:2, isi:2, delay:0, blocks:3, feedback:1, auto:1}};
 const validId = x => /^[A-Z]{0,3}[0-9]{1,5}$/.test(x);
 const lastOf = f => [...load().sessions].reverse().find(s => s.id === S.id && f(s));
 function useId(id){
   S.need = 0; S.id = id; S.trained = load().sets[id] || 1; S.test.task = "both"; S.test.practice = 1;
   S.test.isi = lastOf(s => s.kind === "効果判定")?.isi === 3 ? 3 : "auto";   // 3秒で行った人は3秒のまま
+  S.ytrain.isi = lastOf(s => s.kind === YK.train)?.isi ?? 2;
   S.stm.n = lastOf(s => s.task === STM && s.next)?.next ?? 2; lastIsi();
 }
 // 同じ難しさで前回終わった間隔から始める
@@ -494,6 +503,12 @@ function home(){
   const ok = validId(S.id), ss = load().sessions, ids = [...new Set(ss.map(s => s.id).reverse())].slice(0, 12), lock = ok && ss.some(s => s.id === S.id), yn = [[1,"出す"],[0,"出さない"]], au = [[1,"自動で変える"],[0,"変えない"]];
   if (ok && !ids.includes(S.id)) ids.unshift(S.id);
   const T = S.test, both = T.task === "both", nt = both ? 2 : 1, auto = T.isi === "auto", dl = ok ? doneLv() : [], tm = a => mins(nt*(a.reduce((q,x) => q+secs(60, x, 6), 0)+(T.practice ? secs(6, 3, 1) : 0))), tg = ok ? targetLv() : null, checked = ss.some(s => s.id === S.id && s.kind === "1語ずつの確認" && !s.stopped);
+  const names = k => SETS[k].map(name).join("、"), setLine = line("訓練に使う単語", lock && ss.some(s => s.id === S.id && s.kind !== YM) ? `セット${S.trained}（記録があるため変えられません）` : opt("trained", [[1,"セット1"],[2,"セット2"]]))+`<div class="sub">${names(S.trained)}</div>`;
+  const yu = S.yuse, Y = S["y"+yu], yl = YISI[Y.isi] || [Y.isi], ym = mins(yl.reduce((q,x) => q+secs(YMAX, x, 1), 0)*(Y.sets || 3)*(yu === "test" ? 2 : 1)*(Y.task === "both" ? 2 : 1)+(Y.practice ? secs(6, 3, 1) : 0));
+  const yTask = line("課題", opt(`y${yu}.task`, [["both","両方"],["音声→絵","音声→絵だけ"],["絵→絵","絵→絵だけ"]])), yPr = line("練習", opt(`y${yu}.practice`, [[0,"しない"],[1,"する"]])), one = [[3,"3秒"],[2,"2秒"],[1.5,"1.5秒"],[1,"1秒"]];
+  const yBody = yu === "ref" ? `<div class="sub">${names(0)}を使う検査です。先行研究と並べるときに使います。3セットずつ行います。</div>`+yTask+line("間隔", opt("yref.isi", [["all","3秒→2秒→1秒"],[3,"3秒だけ"],[2,"2秒だけ"],[1,"1秒だけ"]]))+yPr
+    : yu === "test" ? `<div class="sub">訓練語と非訓練語を、交互に3セットずつ行います。正誤は出しません。</div>`+yTask+line("間隔", opt("ytest.isi", [["std","2秒→1.5秒→1秒"],["four","3秒→2秒→1.5秒→1秒"],[3,"3秒だけ"],[2,"2秒だけ"],[1.5,"1.5秒だけ"],[1,"1秒だけ"]]))+yPr+setLine
+    : `<div class="sub">訓練語だけを使い、30語続けて正答することを目指します。誤ったときは、正しい絵を示して終わります。</div>`+line("間隔", opt("ytrain.isi", one))+line("セット数", opt("ytrain.sets", [[3,"3セット"],[5,"5セット"],[10,"10セット"]]))+yPr+setLine;
   app.innerHTML = `<div class="wrap"><h1>単語の聞き取り　評価と訓練</h1>
   <div class="card"><h2>1．番号を選ぶ</h2><div class="row">${ids.map(i => `<button data-id="${i}" class="${i === S.id ? "on" : ""}">${i}</button>`).join("")}<button id="new">＋ 新しい人</button>${lock ? `<button id="rec">${S.id}の記録を見る</button>` : ""}</div>
     ${S.id && !ok ? `<p class="msg">氏名は入れず、P01のような番号にしてください。</p>` : S.need ? `<p class="msg">先に番号を選んでください。はじめての人は「＋ 新しい人」を押します。</p>` : ""}</div>
@@ -501,17 +516,18 @@ function home(){
     <div class="card"><h2>2．効果判定</h2><div class="sub">${both ? "絵→絵と音声→絵を続けて行います。" : T.task+"だけを行います。"}${T.practice ? "練習から始まります。" : ""}<br>${!auto ? `間隔${T.isi}秒・約${tm([T.isi])}分` : dl.length ? `前と同じ間隔（${LV.slice(0, LV.indexOf(dl[dl.length-1])+1).join("秒、")}秒）で行います・約${tm(LV.slice(0, LV.indexOf(dl[dl.length-1])+1))}分` : `間隔2秒から。70%以上できたら1.5秒、1秒へ進みます・約${tm([2])}〜${tm(LV)}分`}${tg ? `<br>効果を見る間隔：${tg}秒` : ""}</div>
       <div class="row"><button class="go" id="goT">効果判定をはじめる</button></div>
       ${ok && !checked ? `<div class="row"><button id="chk">はじめての人は先に：1語ずつの確認</button></div>` : ""}
-      ${fold("test", "設定を変える", line("課題", opt("test.task", [["both","両方"],["絵→絵","絵→絵だけ"],["音声→絵","音声→絵だけ"]]))+line("間隔", opt("test.isi", [["auto","自動で進む"],[3,"3秒だけ"],[2,"2秒だけ"],[1.5,"1.5秒だけ"],[1,"1秒だけ"]]))+line("練習", opt("test.practice", [[1,"する"],[0,"しない"]]))+line("訓練に使う単語", lock && ss.some(s => s.id === S.id && s.kind !== YM) ? `セット${S.trained}（記録があるため変えられません）` : opt("trained", [[1,"セット1"],[2,"セット2"]]))+`<div class="sub">${SETS[S.trained].map(name).join("、")}</div>`)}</div>
+      ${fold("test", "設定を変える", line("課題", opt("test.task", [["both","両方"],["絵→絵","絵→絵だけ"],["音声→絵","音声→絵だけ"]]))+line("間隔", opt("test.isi", [["auto","自動で進む"],[3,"3秒だけ"],[2,"2秒だけ"],[1.5,"1.5秒だけ"],[1,"1秒だけ"]]))+line("練習", opt("test.practice", [[1,"する"],[0,"しない"]]))+setLine)}</div>
     <div class="card"><h2>2．訓練</h2><div class="row">${opt("mode", [["conv","聞いてすぐ押す"],["stm","覚えて順番に押す"]])}</div>
       <div class="sub">${S.mode === "conv" ? `音韻列-意味変換の訓練です。1語ごとに、すぐ押します。<br>間隔${S.conv.isi}秒から・${S.conv.blocks*10}語・約${mins(secs(S.conv.blocks*10, S.conv.isi, S.conv.blocks))}分` : `言語性短期記憶の訓練です。全部聞いてから、順番に押します。押した絵をもう一度押すと取り消せます。<br>1問${S.stm.n}語から・${S.stm.blocks*5}問`}</div>
       <div class="row"><button class="go" id="goR">訓練をはじめる</button></div>
       ${fold("train", "設定を変える", S.mode === "conv" ? line("カテゴリー", opt("conv.cat", Object.entries(CAT)))+line("音", opt("conv.snd", [[0,"似ていない"],[1,"似ている"]]))+`<div class="sub">使う単語：${trainWords(S.conv).map(name).join("、")}${isBase(S.conv) ? "（訓練語）" : "（追加の単語。効果判定には入りません）"}</div>`+line("何秒から始めるか", opt("conv.isi", ISI.map(x => [x, x+"秒"])))+line("途中で間隔を", opt("conv.auto", au))+line("回数", opt("conv.blocks", [[3,"10語×3回"],[5,"10語×5回"],[10,"10語×10回"]]))+line("絵の配置", opt("conv.fixed", [[0,"毎回入れ替える"],[1,"固定する"]]))+line("正誤", opt("conv.feedback", yn))
       : line("何語から始めるか", opt("stm.n", [1,2,3,4,5,6].map(x => [x, x+"語"])))+line("途中で語数を", opt("stm.auto", au))+line("単語の間隔", opt("stm.isi", [[3,"3秒"],[2,"2秒"],[1,"1秒"]]))+line("押すまで待つ", opt("stm.delay", [[0,"なし"],[3,"3秒"],[5,"5秒"]]))+line("回数", opt("stm.blocks", [[2,"5問×2回"],[3,"5問×3回"],[5,"5問×5回"]]))+line("正誤", opt("stm.feedback", yn)))}</div>
   </div>
-  <div class="card" style="padding:6px 18px"><details data-d="yama" style="border:0;margin:0;padding:0" ${S.open.yama ? "open" : ""}><summary>${YM}</summary>
-    <div class="sub">効果判定とは別の検査です。${SETS[0].map(name).join("、")}を最大30語続けて出し、誤ったところで1セットを終わります。続けて正答した語数を、間隔ごとに3セットずつ調べます。</div>
-    ${line("課題", opt("yama.task", [["both","両方"],["音声→絵","音声→絵だけ"],["絵→絵","絵→絵だけ"]]))}${line("間隔", opt("yama.isi", [["all","3秒→2秒→1秒"],[3,"3秒だけ"],[2,"2秒だけ"],[1,"1秒だけ"]]))}${line("練習", opt("yama.practice", [[0,"しない"],[1,"する"]]))}
-    <div class="row"><button class="go" id="goY">この検査をはじめる</button></div></details></div>
+  <div class="card" style="padding:6px 18px"><details data-d="yama" style="border:0;margin:0;padding:0" ${S.open.yama ? "open" : ""}><summary>山﨑ら（2014）に準じた方法</summary>
+    <div class="sub">同じ速さで最大30語を続けて出し、誤ったところで1セットを終わります。続けて正答した語数を数えます。上の効果判定・訓練とは別のものです。</div>
+    <div class="row">${opt("yuse", [["ref","先行研究の6語"],["test","効果判定"],["train","訓練"]])}</div>
+    ${yBody}<div class="sub">最後まで続いたときで約${ym}分</div>
+    <div class="row"><button class="go" id="goY">${{ref:"6語の検査", test:"効果判定", train:"訓練"}[yu]}をはじめる</button></div></details></div>
   <div class="card" style="padding:6px 18px"><details data-d="etc" style="border:0;margin:0;padding:0" ${S.open.etc ? "open" : ""}><summary>そのほか</summary>
     <div class="row"><button id="pr1">練習（絵→絵）</button><button id="pr2">練習（音声→絵）</button><button id="gal">絵と音声の一覧</button>${ok && checked ? `<button id="chk">1語ずつの確認</button>` : ""}</div>
     <div class="row"><b>番号を自分で入れる</b><input type="text" id="id" placeholder="例：P01" autocomplete="off" autocapitalize="characters"><button id="idok">決める</button></div></details></div>
@@ -524,7 +540,7 @@ function home(){
   const go = f => () => { if (ok) return f(); S.need = 1; home(); scrollTo(0, 0); };   // 番号がなければ、選ぶように知らせる
   $("#goT").onclick = go(() => doTest({...S.test}));
   $("#goR").onclick = go(() => S.mode === "conv" ? doTrain({...S.conv}) : doStm({...S.stm}));
-  $("#goY").onclick = go(() => doYama({...S.yama}));
+  $("#goY").onclick = go(() => doYama(S.yuse, {...S["y"+S.yuse]}));
   if ($("#chk")) $("#chk").onclick = doCheck;
   if ($("#rec")) $("#rec").onclick = records;
   $("#pr1").onclick = () => doPractice("絵→絵"); $("#pr2").onclick = () => doPractice("音声→絵"); $("#gal").onclick = gallery;
